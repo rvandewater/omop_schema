@@ -8,8 +8,9 @@ import polars as pl
 import polars.selectors as cs
 import pytest
 
+from omop_schema import scan as scan_module
 from omop_schema.convert import convert_to_schema_polars
-from omop_schema.scan import SHARDS_PER_CONCAT, scan_table
+from omop_schema.scan import SHARDS_PER_CONCAT, read_parquet_schemas, scan_table
 from omop_schema.utils import load_table_polars
 from omop_schema.versions import get_schema_loader
 
@@ -140,6 +141,34 @@ def test_more_shards_than_one_concat_takes_are_all_read(tmp_path: Path):
     df = scan_table(tmp_path / "death", SCHEMA).collect()
 
     assert sorted(df["person_id"].to_list()) == list(range(n_shards))
+
+
+def test_shard_footers_are_read_once_and_queries_planned_without_the_files(tmp_path: Path):
+    # On a shared filesystem every footer read waits for the file server: scan_table reads each shard's footer
+    # once, and the plan carries the schemas, so planning a query does not open the shards again.
+    (tmp_path / "death").mkdir()
+    for i in range(5):
+        pl.DataFrame({"person_id": [i], "xtn_shard": [str(i)]}).write_parquet(
+            tmp_path / "death" / f"{i}.parquet"
+        )
+
+    table = scan_table(tmp_path / "death", SCHEMA)
+    (tmp_path / "death").rename(tmp_path / "moved")
+
+    assert table.collect_schema()["person_id"] == pl.Int64
+    (tmp_path / "moved").rename(tmp_path / "death")
+    assert sorted(table.collect()["xtn_shard"].to_list()) == ["0", "1", "2", "3", "4"]
+
+
+@pytest.mark.parametrize("threads", [1, 3, 64])
+def test_footers_read_in_threads_keep_the_file_order(tmp_path: Path, monkeypatch, threads):
+    monkeypatch.setattr(scan_module, "FOOTER_READ_THREADS", threads)
+    files = []
+    for i in range(10):
+        files.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({f"c{i}": [i]}).write_parquet(files[-1])
+
+    assert [list(schema) for schema in read_parquet_schemas(files)] == [[f"c{i}"] for i in range(10)]
 
 
 def test_list_of_shards_needs_a_table_name_for_an_omop_schema(tmp_path: Path):

@@ -10,7 +10,9 @@ them) are read as dates.
 
 import csv
 import gzip
+import os
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import polars as pl
@@ -34,6 +36,10 @@ DATETIME_FORMATS = (
 )
 # Shards concatenated per step; one concat over thousands of lazy shards can exhaust memory in Polars.
 SHARDS_PER_CONCAT = 64
+# Parquet footers read at once. On a shared filesystem (GPFS, NFS, Lustre) every footer read waits for the
+# file server, so reading the footers of thousands of shards one after another adds those waits up; Polars
+# releases the GIL while it reads, so threads overlap them.
+FOOTER_READ_THREADS = int(os.environ.get("OMOP_SCHEMA_FOOTER_READ_THREADS", "32"))
 
 PolarsSchema = Mapping[str, pl.DataType]
 
@@ -171,7 +177,10 @@ def scan_table(
     if csv_files:
         frames = [_scan_csv_file(fp, target, strict, lowercase_columns) for fp in csv_files]
     elif parquet_files:
-        frames = [_scan_parquet_file(fp, target, strict, lowercase_columns) for fp in parquet_files]
+        frames = [
+            _scan_parquet_files(group, current, target, strict, lowercase_columns)
+            for group, current in _group_by_schema(parquet_files).items()
+        ]
     else:
         return None
 
@@ -225,10 +234,44 @@ def _scan_csv_file(fp: Path, target: PolarsSchema, strict: bool, lowercase: bool
     )
 
 
-def _scan_parquet_file(fp: Path, target: PolarsSchema, strict: bool, lowercase: bool) -> pl.LazyFrame:
-    frame = pl.scan_parquet(fp)
-    current = frame.collect_schema()
-    renamed = _renamed(current.names(), lowercase)
+def read_parquet_schemas(files: Sequence[Path]) -> list[dict[str, pl.DataType]]:
+    """The Polars schema of each Parquet file, from its footer, read in `FOOTER_READ_THREADS` threads.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     fps = [Path(d) / f"{i}.parquet" for i in range(2)]
+        ...     pl.DataFrame({"person_id": [1]}).write_parquet(fps[0])
+        ...     pl.DataFrame({"person_id": ["1"], "xtn_site": ["a"]}).write_parquet(fps[1])
+        ...     read_parquet_schemas(fps)
+        [{'person_id': Int64}, {'person_id': String, 'xtn_site': String}]
+    """
+    if len(files) <= 1:
+        return [dict(pl.read_parquet_schema(fp)) for fp in files]
+    with ThreadPoolExecutor(min(FOOTER_READ_THREADS, len(files))) as pool:
+        return [dict(schema) for schema in pool.map(pl.read_parquet_schema, files)]
+
+
+def _group_by_schema(files: Sequence[Path]) -> dict[tuple[Path, ...], dict[str, pl.DataType]]:
+    """The files grouped by their Parquet schema (column names, order and types), in order of first appearance."""
+    groups: dict[tuple[tuple[str, pl.DataType], ...], list[Path]] = {}
+    schemas = {}
+    for fp, current in zip(files, read_parquet_schemas(files)):
+        key = tuple(current.items())
+        groups.setdefault(key, []).append(fp)
+        schemas[key] = current
+    return {tuple(group): schemas[key] for key, group in groups.items()}
+
+
+def _scan_parquet_files(
+    files: Sequence[Path], current: PolarsSchema, target: PolarsSchema, strict: bool, lowercase: bool
+) -> pl.LazyFrame:
+    # Shards of one schema are one multi-file scan: Polars bounds how many of its files it reads at once
+    # (POLARS_MAX_CONCURRENT_SCANS), where a stack of single-file scans can have thousands in flight, each
+    # waiting on a shared filesystem. Given the schema already read, Polars plans queries over the scan without
+    # opening the files again.
+    frame = pl.scan_parquet(list(files), schema=current)
+    renamed = _renamed(list(current), lowercase)
     return frame.rename(renamed).with_columns(
         cast_to_type(renamed.get(name, name), dtype, target[name.lower()], strict)
         for name, dtype in current.items()
