@@ -16,6 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from .schema.base import OMOPSchemaBase
 
@@ -37,8 +39,9 @@ DATETIME_FORMATS = (
 # Shards concatenated per step; one concat over thousands of lazy shards can exhaust memory in Polars.
 SHARDS_PER_CONCAT = 64
 # Parquet footers read at once. On a shared filesystem (GPFS, NFS, Lustre) every footer read waits for the
-# file server, so reading the footers of thousands of shards one after another adds those waits up; Polars
-# releases the GIL while it reads, so threads overlap them.
+# file server, so reading the footers of thousands of shards one after another adds those waits up; pyarrow
+# releases the GIL while it reads, so threads overlap them (Polars' reader barely does: on GPFS 42 files/s in
+# 32 threads, pyarrow 1,695).
 FOOTER_READ_THREADS = int(os.environ.get("OMOP_SCHEMA_FOOTER_READ_THREADS", "32"))
 
 PolarsSchema = Mapping[str, pl.DataType]
@@ -235,7 +238,8 @@ def _scan_csv_file(fp: Path, target: PolarsSchema, strict: bool, lowercase: bool
 
 
 def read_parquet_schemas(files: Sequence[Path]) -> list[dict[str, pl.DataType]]:
-    """The Polars schema of each Parquet file, from its footer, read in `FOOTER_READ_THREADS` threads.
+    """The Polars schema of each Parquet file, from its footer, read in `FOOTER_READ_THREADS` threads: the
+    types Polars reads the file as (`pl.read_parquet_schema`), from pyarrow's faster footer reads.
 
     Examples:
         >>> import tempfile
@@ -247,13 +251,63 @@ def read_parquet_schemas(files: Sequence[Path]) -> list[dict[str, pl.DataType]]:
         [{'person_id': Int64}, {'person_id': String, 'xtn_site': String}]
     """
     if len(files) <= 1:
-        return [dict(pl.read_parquet_schema(fp)) for fp in files]
+        return [_parquet_schema(fp) for fp in files]
     with ThreadPoolExecutor(min(FOOTER_READ_THREADS, len(files))) as pool:
-        return [dict(schema) for schema in pool.map(pl.read_parquet_schema, files)]
+        return list(pool.map(_parquet_schema, files))
+
+
+def _parquet_schema(fp: Path) -> dict[str, pl.DataType]:
+    """`pl.read_parquet_schema(fp)`, converted from pyarrow's footer read where the two agree."""
+    footer = pq.ParquetFile(fp)
+    arrow = footer.schema_arrow
+    # Polars types INT96 timestamps (older Spark and Hive exports) by the Arrow schema stored with them where
+    # pyarrow makes them nanoseconds, and an all-null column without a stored Arrow schema as Int32 where
+    # pyarrow makes it null: for those, and types the tests do not cover, Polars reads the footer itself.
+    int96 = any(footer.schema.column(i).physical_type == "INT96" for i in range(len(footer.schema)))
+    if int96 or not all(_converts_like_polars(field.type) for field in arrow):
+        return dict(pl.read_parquet_schema(fp))
+    # Shards of a table nearly always share one schema: convert each schema once.
+    if (converted := _CONVERTED.get(arrow)) is None:
+        converted = _CONVERTED[arrow] = dict(pl.from_arrow(arrow.empty_table()).schema)
+    return dict(converted)
+
+
+#: The Polars schemas `pl.from_arrow` gives the Arrow schemas `_parquet_schema` has met, by Arrow schema.
+_CONVERTED: dict[pa.Schema, dict[str, pl.DataType]] = {}
+
+
+def _converts_like_polars(dtype: pa.DataType) -> bool:
+    """Whether `pl.from_arrow` gives a column of this Arrow type the type Polars reads it from Parquet as."""
+    t = pa.types
+    if t.is_list(dtype) or t.is_large_list(dtype):
+        return _converts_like_polars(dtype.value_type)
+    if t.is_struct(dtype):
+        return all(_converts_like_polars(dtype.field(i).type) for i in range(dtype.num_fields))
+    if t.is_dictionary(dtype):
+        return _converts_like_polars(dtype.value_type)
+    return any(
+        check(dtype)
+        for check in (
+            t.is_integer,
+            t.is_floating,
+            t.is_boolean,
+            t.is_string,
+            t.is_large_string,
+            t.is_binary,
+            t.is_large_binary,
+            t.is_fixed_size_binary,
+            t.is_date32,
+            t.is_timestamp,
+            t.is_time,
+            t.is_duration,
+            t.is_decimal,
+        )
+    )
 
 
 def _group_by_schema(files: Sequence[Path]) -> dict[tuple[Path, ...], dict[str, pl.DataType]]:
-    """The files grouped by their Parquet schema (column names, order and types), in order of first appearance."""
+    """The files grouped by their Parquet schema (column names, order and types), in order of first
+    appearance."""
     groups: dict[tuple[tuple[str, pl.DataType], ...], list[Path]] = {}
     schemas = {}
     for fp, current in zip(files, read_parquet_schemas(files)):
@@ -268,8 +322,8 @@ def _scan_parquet_files(
 ) -> pl.LazyFrame:
     # Shards of one schema are one multi-file scan: Polars bounds how many of its files it reads at once
     # (POLARS_MAX_CONCURRENT_SCANS), where a stack of single-file scans can have thousands in flight, each
-    # waiting on a shared filesystem. Given the schema already read, Polars plans queries over the scan without
-    # opening the files again.
+    # waiting on a shared filesystem. Given the schema already read, Polars plans queries over the scan
+    # without opening the files again.
     frame = pl.scan_parquet(list(files), schema=current)
     renamed = _renamed(list(current), lowercase)
     return frame.rename(renamed).with_columns(

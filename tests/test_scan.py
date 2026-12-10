@@ -1,11 +1,14 @@
 """Reading OMOP tables into their schema with `omop_schema.scan.scan_table`."""
 
 import datetime as dt
+import decimal
 import gzip
 from pathlib import Path
 
 import polars as pl
 import polars.selectors as cs
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from omop_schema import scan as scan_module
@@ -169,6 +172,62 @@ def test_footers_read_in_threads_keep_the_file_order(tmp_path: Path, monkeypatch
         pl.DataFrame({f"c{i}": [i]}).write_parquet(files[-1])
 
     assert [list(schema) for schema in read_parquet_schemas(files)] == [[f"c{i}"] for i in range(10)]
+
+
+def _every_type() -> pa.Table:
+    day, moment = dt.date(2020, 1, 1), dt.datetime(2020, 1, 1)
+    columns = {
+        **{
+            f"{t}": pa.array([1], getattr(pa, t)())
+            for t in ("int8", "int16", "int32", "int64", "uint8", "uint64")
+        },
+        "f16": pa.array([1.0], pa.float16()),
+        "f32": pa.array([1.0], pa.float32()),
+        "f64": pa.array([1.0], pa.float64()),
+        "bool": pa.array([True]),
+        "str": pa.array(["a"]),
+        "lstr": pa.array(["a"], pa.large_string()),
+        "bin": pa.array([b"a"]),
+        "lbin": pa.array([b"a"], pa.large_binary()),
+        "fbin": pa.array([b"ab"], pa.binary(2)),
+        "date": pa.array([day]),
+        **{f"ts_{u}": pa.array([moment], pa.timestamp(u)) for u in ("s", "ms", "us", "ns")},
+        "ts_utc": pa.array([moment], pa.timestamp("us", tz="UTC")),
+        "ts_ny": pa.array([moment], pa.timestamp("ms", tz="America/New_York")),
+        "time_ms": pa.array([dt.time(1)], pa.time32("ms")),
+        "time_us": pa.array([dt.time(1)], pa.time64("us")),
+        "duration": pa.array([1], pa.duration("us")),
+        "decimal": pa.array([decimal.Decimal("1.50")], pa.decimal128(10, 2)),
+        "dictionary": pa.array(["a"]).dictionary_encode(),
+        "null": pa.array([None], pa.null()),
+        "list": pa.array([[1]]),
+        "struct": pa.array([{"x": 1, "t": moment}]),
+    }
+    return pa.table(columns)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"store_schema": False},
+        {"use_deprecated_int96_timestamps": True},
+        {"use_deprecated_int96_timestamps": True, "store_schema": False},
+    ],
+    ids=["arrow_schema", "no_arrow_schema", "int96", "int96_no_arrow_schema"],
+)
+def test_footer_schemas_are_the_types_polars_reads(tmp_path: Path, options):
+    # The footers are read with pyarrow, which is much faster on a shared filesystem, and must give each scan
+    # exactly the types Polars itself reads the file as, INT96 timestamps and all-null columns included.
+    fp = tmp_path / "every_type.parquet"
+    pq.write_table(_every_type(), fp, **options)
+    pl.DataFrame(
+        {"c": pl.Series(["x"], dtype=pl.Categorical), "e": pl.Series(["x"], dtype=pl.Enum(["x"]))}
+    ).write_parquet(tmp_path / "polars.parquet")
+
+    for path in (fp, tmp_path / "polars.parquet"):
+        assert read_parquet_schemas([path]) == [dict(pl.read_parquet_schema(path))]
+    assert scan_table(fp, None).collect().height == 1
 
 
 def test_list_of_shards_needs_a_table_name_for_an_omop_schema(tmp_path: Path):
